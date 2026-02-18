@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Enterprise Voice Helpdesk</title>
+</head>
+<body>
+
+<h1>🎙 Enterprise Voice Helpdesk</h1>
+
+<button onclick="startRecording()">Start Speaking</button>
+<button onclick="stopRecording()">Stop</button>
+
+<p id="status"></p>
+<p><strong>Transcript:</strong></p>
+<p id="transcript"></p>
+
+<script>
+
+let mediaRecorder;
+let audioChunks = [];
+
+async function startRecording() {
+
+    document.getElementById("status").innerText = "Listening...";
+    audioChunks = [];
+
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+    mediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
+
+    mediaRecorder.ondataavailable = e => {
+        audioChunks.push(e.data);
+    };
+
+    mediaRecorder.start();
+}
+
+async function stopRecording() {
+
+    document.getElementById("status").innerText = "Processing...";
+
+    mediaRecorder.stop();
+
+    mediaRecorder.onstop = async () => {
+
+        const audioBlob = new Blob(audioChunks, { type: "audio/webm" });
+
+        const formData = new FormData();
+        formData.append("audio", audioBlob, "audio.webm");
+
+        const response = await fetch("/voice", {
+            method: "POST",
+            body: formData
+        });
+
+        const data = await response.json();
+
+        document.getElementById("transcript").innerText = data.transcript;
+        document.getElementById("status").innerText = "Done";
+
+        // Play voice reply
+        const audio = new Audio("data:audio/mp3;base64," + data.audio);
+        audio.play();
+    };
+}
+
+</script>
+
+</body>
+</html>
