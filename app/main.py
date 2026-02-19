@@ -1,135 +1,160 @@
+from dotenv import load_dotenv
+load_dotenv()
+
 import os
-import json
 import uuid
 import base64
-from fastapi import FastAPI, UploadFile, File
+import json
+import logging
+from enum import Enum
+
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import HTMLResponse
 from openai import OpenAI
+from pydantic import BaseModel
 
-from .kb_search import search_kb
-from .config import OPENAI_API_KEY, OPENAI_MODEL
+import guardrails as gd
+
+from azure.monitor.opentelemetry import configure_azure_monitor
+from opentelemetry import trace
+
+# ---------------------------------
+# Azure App Insights
+# ---------------------------------
+if os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
+    configure_azure_monitor()
+
+tracer = trace.get_tracer(__name__)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ---------------------------------
+# OpenAI Setup
+# ---------------------------------
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    raise ValueError("OPENAI_API_KEY missing in .env")
+
+client = OpenAI(api_key=OPENAI_API_KEY)
+OPENAI_MODEL = "gpt-4o-mini"
 
 app = FastAPI(title="Enterprise Voice Helpdesk Agent")
-client = OpenAI(api_key=OPENAI_API_KEY)
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TEMPLATES_DIR = os.path.join(BASE_DIR, "web", "templates")
+# ---------------------------------
+# Guardrails Schema
+# ---------------------------------
 
-# ----------------------------
-# Mock Ticket Store
-# ----------------------------
+class Priority(str, Enum):
+    Low = "Low"
+    Medium = "Medium"
+    High = "High"
+
+class TicketClassification(BaseModel):
+    category: str
+    subcategory: str
+    resolution: str
+    priority: Priority
+
+guard = gd.Guard.from_pydantic(TicketClassification)
+
 MOCK_TICKETS = []
 
-# ----------------------------
-# Serve UI
-# ----------------------------
+# ---------------------------------
+# UI
+# ---------------------------------
 @app.get("/", response_class=HTMLResponse)
-async def serve_ui():
-    with open(os.path.join(TEMPLATES_DIR, "voice.html"), "r", encoding="utf-8") as f:
-        return f.read()
+async def home():
+    return open("web/templates/voice.html").read()
 
-# ----------------------------
-# View Tickets
-# ----------------------------
+# ---------------------------------
+# View Tickets (Mock Freshservice)
+# ---------------------------------
 @app.get("/freshservice/tickets")
-async def list_tickets():
-    return {
-        "total": len(MOCK_TICKETS),
-        "tickets": MOCK_TICKETS
-    }
+async def view_tickets():
+    return {"total": len(MOCK_TICKETS), "tickets": MOCK_TICKETS}
 
-# ----------------------------
-# Voice Endpoint
-# ----------------------------
+# ---------------------------------
+# Voice Processing
+# ---------------------------------
 @app.post("/voice")
 async def process_voice(audio: UploadFile = File(...)):
 
-    # Read audio bytes properly
-    audio_bytes = await audio.read()
+    with tracer.start_as_current_span("voice_pipeline"):
 
-    # 1️⃣ TRANSCRIBE
-    transcript_response = client.audio.transcriptions.create(
-        model="whisper-1",
-        file=(audio.filename or "audio.webm", audio_bytes, audio.content_type)
-    )
+        audio_bytes = await audio.read()
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="Empty audio")
 
-    transcript = transcript_response.text
+        # 1️⃣ Transcription
+        transcript_response = client.audio.transcriptions.create(
+            model="whisper-1",
+            file=(audio.filename or "audio.webm", audio_bytes, audio.content_type)
+        )
 
-    # 2️⃣ VECTOR SEARCH
-    kb_results = search_kb(transcript)
-    context = "\n\n".join([r.get("content", "") for r in kb_results[:5]])
+        transcript = transcript_response.text
+        logger.info(f"Transcript: {transcript}")
 
-    # 3️⃣ CLASSIFY
-    prompt = f"""
-You are an enterprise IT helpdesk AI.
+        # 2️⃣ Guardrails Classification
+        try:
+            validation = guard(
+                llm_api=client.chat.completions.create,
+                model=OPENAI_MODEL,
+                prompt_params={
+                    "input": transcript
+                },
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Classify IT issue and return category, subcategory, resolution and priority (Low/Medium/High)."
+                    },
+                    {
+                        "role": "user",
+                        "content": transcript
+                    }
+                ],
+                temperature=0
+            )
 
-User Query:
-{transcript}
+            validated = validation.validated_output
 
-Knowledge Base:
-{context}
+            logger.info(f"Guardrails validated output: {validated}")
 
-Return ONLY JSON:
+        except Exception as e:
+            logger.error(f"Guardrails validation failed: {str(e)}")
+            validated = {
+                "category": "General",
+                "subcategory": "Unclassified",
+                "resolution": "Manual review required",
+                "priority": "Medium"
+            }
 
-{{
-  "category":"",
-  "subcategory":"",
-  "resolution":"",
-  "priority":""
-}}
+        # 3️⃣ Create Ticket
+        ticket_id = str(uuid.uuid4())
+        ticket = {"ticket_id": ticket_id, **validated}
+        MOCK_TICKETS.append(ticket)
 
-Priority must be Low, Medium, or High.
+        logger.info(f"Ticket Created: {ticket_id}")
+
+        # 4️⃣ TTS Response
+        spoken_text = f"""
+This is IT Helpdesk.
+Your ticket has been created.
+Category: {ticket['category']}.
+Priority: {ticket['priority']}.
+Your ticket number is {ticket_id}.
 """
 
-    response = client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
-        temperature=0
-    )
+        speech = client.audio.speech.create(
+            model="gpt-4o-mini-tts",
+            voice="alloy",
+            input=spoken_text
+        )
 
-    result = json.loads(response.choices[0].message.content)
+        audio_out = base64.b64encode(speech.read()).decode()
 
-    # 4️⃣ CREATE MOCK TICKET
-    ticket = {
-        "ticket_id": str(uuid.uuid4()),
-        "category": result["category"],
-        "subcategory": result["subcategory"],
-        "priority": result["priority"],
-        "resolution": result["resolution"]
-    }
-
-    MOCK_TICKETS.append(ticket)
-
-    # 5️⃣ BUILD RESPONSE
-    spoken_text = f"""
-Hello.
-
-Your issue is categorized under {ticket['category']}.
-
-Subcategory: {ticket['subcategory']}.
-
-Priority level: {ticket['priority']}.
-
-A support ticket has been created.
-
-Your ticket number is {ticket['ticket_id']}.
-
-Is there anything else I can help you with?
-"""
-
-    # 6️⃣ TTS
-    speech = client.audio.speech.create(
-        model="gpt-4o-mini-tts",
-        voice="alloy",
-        input=spoken_text
-    )
-
-    audio_output = speech.read()
-    audio_base64 = base64.b64encode(audio_output).decode()
-
-    return {
-        "transcript": transcript,
-        "ticket": ticket,
-        "audio": audio_base64
-    }
+        return {
+            "transcript": transcript,
+            "ticket": ticket,
+            "audio": audio_out
+        }
